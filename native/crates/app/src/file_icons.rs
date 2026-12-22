@@ -138,7 +138,7 @@ impl FileIconTheme {
     /// sitting on the baseline of a line of `font_size` text. `None` when the theme has no glyph for the file.
     pub fn file_icon(&self, path: &Path, language_id: &str, kind: ThemeKind, font_size: f32, line_height: f32, foreground: Rgba) -> Option<Div> {
         path.file_name()?;
-        self.icon(self.definition_id(&path.to_string_lossy().to_lowercase(), language_id, kind)?, font_size, line_height, foreground)
+        self.icon(self.definition_id(path, language_id, kind)?, font_size, line_height, foreground)
     }
 
     pub fn has_file_icons(&self) -> bool {
@@ -194,18 +194,20 @@ impl FileIconTheme {
 
     /// Specificity as in `definition_id`; `expanded` is `.monaco-tl-twistie.collapsible:not(.collapsed) + .monaco-tl-contents`.
     fn folder_definition_id(&self, folder: FolderIcon, kind: ThemeKind) -> Option<&str> {
-        let path = folder.path.to_string_lossy().to_lowercase();
-        let (name, parent) = name_and_parent(&path);
+        let (name, parent) = name_and_parent(folder.path);
+        let name = name.to_string_lossy().to_lowercase();
+        let parent = parent.map(|parent| parent.to_string_lossy().to_lowercase());
+        let parent = parent.as_deref();
         let mut candidates: Vec<(usize, &String)> = Vec::new();
         for (section, qualifier) in self.sections(kind) {
             let (plain, expanded, plain_named, expanded_named) = match folder.is_root {
                 true => (
                     section.root_folder.as_ref().or(section.folder.as_ref()),
                     section.root_folder_expanded.as_ref().or(section.folder_expanded.as_ref()),
-                    named(&section.root_folder_names, name, None),
-                    named(&section.root_folder_names_expanded, name, None),
+                    named(&section.root_folder_names, &name, None),
+                    named(&section.root_folder_names_expanded, &name, None),
                 ),
-                false => (section.folder.as_ref(), section.folder_expanded.as_ref(), named(&section.folder_names, name, parent), named(&section.folder_names_expanded, name, parent)),
+                false => (section.folder.as_ref(), section.folder_expanded.as_ref(), named(&section.folder_names, &name, parent), named(&section.folder_names_expanded, &name, parent)),
             };
             candidates.extend(plain.map(|id| (2 + qualifier, id)));
             candidates.extend(plain_named.into_iter().map(|(extra, id)| (3 + extra + qualifier, id)));
@@ -218,10 +220,13 @@ impl FileIconTheme {
     }
 
     /// The highest CSS specificity wins; on a tie the rule written later, so the light and high contrast sections
-    /// (collected after the base one) and within a section file names over extensions over languages. `path` is
-    /// lowercase; a key's parent folder (`dir/name`) adds its `-name-dir-icon` class.
-    fn definition_id(&self, path: &str, language_id: &str, kind: ThemeKind) -> Option<&str> {
-        let (name, parent) = name_and_parent(path);
+    /// (collected after the base one) and within a section file names over extensions over languages. Names are
+    /// matched lowercase; a key's parent folder (`dir/name`) adds its `-name-dir-icon` class.
+    fn definition_id(&self, path: impl AsRef<Path>, language_id: &str, kind: ThemeKind) -> Option<&str> {
+        let (name, parent) = name_and_parent(path.as_ref());
+        let name = name.to_string_lossy().to_lowercase();
+        let parent = parent.map(|parent| parent.to_string_lossy().to_lowercase());
+        let parent = parent.as_deref();
         let mut candidates: Vec<(usize, &String)> = Vec::new();
         for (section, qualifier) in self.sections(kind) {
             // `.show-file-icons` (+ `.vs` / `.hc-black`) then the classes each selector lists.
@@ -238,7 +243,7 @@ impl FileIconTheme {
                     candidates.push((4 + extension.matches('.').count() + extra + qualifier, id));
                 }
             }
-            for (extra, id) in named(&section.file_names, name, parent) {
+            for (extra, id) in named(&section.file_names, &name, parent) {
                 candidates.push((5 + name.matches('.').count() + extra + qualifier, id));
             }
         }
@@ -292,13 +297,8 @@ impl Associations {
 }
 
 /// getIconClasses.ts `fileIconDirectoryRegex`: the last segment and the one before it, if any.
-fn name_and_parent(path: &str) -> (&str, Option<&str>) {
-    let mut parts = path.rsplit(|c| c == '/' || c == '\\');
-
-    let name = parts.next().unwrap_or(path);
-    let parent = parts.next().filter(|p| !p.is_empty());
-
-    (name, parent)
+fn name_and_parent(path: &Path) -> (&Path, Option<&Path>) {
+    (Path::new(path.file_name().unwrap_or_default()), path.parent().and_then(Path::file_name).map(Path::new))
 }
 
 /// The key's own entry and its `parent/key` entry (handleParentFolder), the latter one class more specific.
@@ -409,7 +409,7 @@ mod tests {
         std::fs::write(folder.join("icon_themes/icons.json"), family.to_string()).unwrap();
         let extension = scan_extension(&folder, false).unwrap();
         let theme = FileIconTheme::load(&[extension], "Icons").unwrap();
-        let icon = |name: &str| theme.definition_id(&format!("/w/{}", name.to_lowercase()), "plaintext", ThemeKind::Dark).map(str::to_owned);
+        let icon = |name: &str| theme.definition_id(format!("/w/{name}"), "plaintext", ThemeKind::Dark).map(str::to_owned);
         for (name, expected) in [(".alexrc", "alex"), ("a.d.ts", "typescript-def"), ("a.ts", "typescript"), ("CNAME", "http"), ("Dockerfile", "docker"), ("LICENSE", "license"), ("notes", "default"), ("package.json", "npm"), ("README", "readme"), ("tsconfig.json", "json"), ("x.package.json", "npm")] {
             assert_eq!(icon(name), Some(expected.to_owned()), "{name}");
         }
@@ -512,9 +512,11 @@ mod tests {
             file_names: map(&[("package.json", "_json"), ("app/package.json", "_app_json")]),
             file_extensions: map(&[("ts", "_ts"), ("test/ts", "_test_ts")]),
             folder_names: map(&[("src", "_src"), ("packages/src", "_pkg_src")]),
+            folder_names_expanded: map(&[("src", "_src_open"), ("packages/src", "_pkg_src_open")]),
+            language_ids: map(&[("json", "_json")]),
             ..Default::default()
         };
-        let definitions = ["_json", "_app_json", "_ts", "_test_ts", "_src", "_pkg_src"]
+        let definitions = ["_json", "_app_json", "_ts", "_test_ts", "_src", "_pkg_src", "_src_open", "_pkg_src_open"]
             .into_iter()
             .map(|id| (id.to_string(), IconDefinition { outline: None, image: None, mask: None, color: None }))
             .collect();
@@ -524,8 +526,24 @@ mod tests {
         assert_eq!(theme.definition_id("/w/app/nested/package.json", "json", ThemeKind::Dark), Some("_json"));
         assert_eq!(theme.definition_id("/w/test/a.ts", "typescript", ThemeKind::Dark), Some("_test_ts"));
         assert_eq!(theme.definition_id("/w/a.ts", "typescript", ThemeKind::Dark), Some("_ts"));
+        assert_eq!(theme.definition_id("/w/App/Package.JSON", "json", ThemeKind::Dark), Some("_app_json"));
+        assert_eq!(theme.definition_id("/w/Test/A.TS", "typescript", ThemeKind::Dark), Some("_test_ts"));
+        assert_eq!(theme.definition_id("", "json", ThemeKind::Dark), Some("_json"));
         let folder = |path, is_root| theme.folder_definition_id(FolderIcon { path: Path::new(path), is_root, expanded: false }, ThemeKind::Dark);
         assert_eq!(folder("/w/packages/src", false), Some("_pkg_src"));
         assert_eq!(folder("/w/src", false), Some("_src"));
+        assert_eq!(folder("/w/Packages/Src", false), Some("_pkg_src"));
+        let expanded = |path| theme.folder_definition_id(FolderIcon { path: Path::new(path), is_root: false, expanded: true }, ThemeKind::Dark);
+        assert_eq!(expanded("/w/Packages/Src"), Some("_pkg_src_open"));
+        assert_eq!(expanded("/w/Src"), Some("_src_open"));
+        #[cfg(windows)]
+        {
+            assert_eq!(folder(r"C:\w\Src", false), Some("_src"));
+            assert_eq!(folder(r"C:\w\Packages\Src", false), Some("_pkg_src"));
+            assert_eq!(expanded(r"C:\w\Packages\Src"), Some("_pkg_src_open"));
+            assert_eq!(theme.definition_id(r"C:\w\App\Package.JSON", "json", ThemeKind::Dark), Some("_app_json"));
+            assert_eq!(theme.definition_id(r"C:\w\Test\A.TS", "typescript", ThemeKind::Dark), Some("_test_ts"));
+        }
     }
+
 }
